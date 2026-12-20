@@ -324,6 +324,12 @@ function resonanceTravel(port) {
   addEventListener('focus', focus);
   document.addEventListener('visibilitychange', focus);
   addEventListener('pageshow', e => { if (e.persisted) arrive(); });
+  // WebKit can start the next document before pagehide during a slow load.
+  // Save intent early without interrupting playback or prompting on navigation.
+  addEventListener('beforeunload', () => {
+    if (!mine || !active()) return;
+    try { sessionStorage.setItem(sessionKey, JSON.stringify(snapshot(true))); } catch {}
+  });
   addEventListener('pagehide', () => {
     if (!mine && !active()) {
       if (port.busy?.()) stop();
