@@ -9,14 +9,15 @@ root.innerHTML='<button class="music-toggle" type="button" aria-label="Play back
 document.body.append(root);
 const toggle=root.querySelector('.music-toggle'),status=root.querySelector('.music-status'),next=root.querySelector('.music-next'),volume=root.querySelector('input');
 const el=document.createElement('audio');el.preload='none';el.hidden=true;el.volume=.4;document.body.append(el);
+const shelf=resonanceCatalog(), shared=new Map();
 let tracks=[],index=0,timer=null,want=false,token=0,restore=0,lastSaved=0;
 const key='seventh-seat-soundtrack-v1';
 let prior={};try{prior=JSON.parse(sessionStorage.getItem(key))||{};}catch{}
 if(Number.isFinite(prior.volume)){el.volume=Math.max(0,Math.min(1,prior.volume));volume.value=el.volume;}
 function save(){if(!tracks.length)return;try{sessionStorage.setItem(key,JSON.stringify({file:tracks[index],time:el.currentTime,volume:el.volume}));}catch{}}
 function reflect(){const playing=want&&!el.paused&&!el.ended;toggle.setAttribute('aria-pressed',String(playing));toggle.setAttribute('aria-label',playing?'Pause background music':'Play background music');root.classList.toggle('is-playing',playing);}
-function label(){return tracks[index].replace(/\.[^.]+$/,'').replace(/_/g,' ');}
-function load(){el.src=new URL('audio/'+tracks[index],base).href;}
+function label(){return shared.get(tracks[index])?.title || tracks[index].replace(/\.[^.]+$/,'').replace(/_/g,' ');}
+function load(){el.src=shared.get(tracks[index])?.src || new URL('audio/'+tracks[index],base).href;}
 async function play(){const attempt=++token;want=true;clearTimeout(timer);if(!el.getAttribute('src'))load();status.textContent='Loading · '+label();try{await el.play();if(attempt!==token){if(!want)el.pause();return;}status.textContent='Playing · '+label();reflect();}catch{if(attempt!==token)return;want=false;reflect();status.textContent='Playback could not start. Press play to retry, or try the next track.';}}
 function pause(){++token;want=false;clearTimeout(timer);el.pause();save();reflect();status.textContent='Paused · '+label();}
 function advance(){if(!tracks.length)return;const resume=want;pause();index=(index+1)%tracks.length;restore=0;load();save();status.textContent='Ready · '+label();if(resume)play();}
@@ -25,13 +26,22 @@ volume.addEventListener('input',()=>{el.volume=Number(volume.value);save();});
 el.addEventListener('loadedmetadata',()=>{if(restore>0&&restore<el.duration)el.currentTime=restore;restore=0;});
 el.addEventListener('playing',()=>{if(!want){el.pause();return;}status.textContent='Playing · '+label();reflect();});
 el.addEventListener('pause',reflect);
-el.addEventListener('error',()=>{++token;want=false;clearTimeout(timer);reflect();status.textContent='This track could not load. Try the next track.';});
+el.addEventListener('error',()=>{
+ if(shared.has(tracks[index])&&el.error){
+   ++token;restore=0;index=0;load();save();if(want)play();return;
+ }
+ ++token;want=false;clearTimeout(timer);reflect();status.textContent='This track could not load. Try the next track.';});
 el.addEventListener('timeupdate',()=>{if(Date.now()-lastSaved>4000){save();lastSaved=Date.now();}});
 el.addEventListener('ended',()=>{const resume=want,wrapped=index===tracks.length-1;index=(index+1)%tracks.length;restore=0;load();save();reflect();if(resume){status.textContent=wrapped?'A short pause before the playlist repeats…':'Loading next track…';timer=setTimeout(()=>{if(want)play();},wrapped?3000:0);}});
 addEventListener('pagehide',()=>{save();clearTimeout(timer);});
 fetch(new URL('audio/playlist.json',base)).then(r=>{if(!r.ok)throw Error();return r.json();}).then(list=>{
  if(!Array.isArray(list)||list.some(n=>typeof n!=='string'||! /^[A-Za-z0-9][A-Za-z0-9._-]*\.(mp3|m4a|aac|ogg)$/i.test(n)))throw Error();
  tracks=list;if(!tracks.length){root.remove();el.remove();return;}
+ function append(songs){
+   for(const song of songs){shared.set(song.id,song);tracks.push(song.id);}
+   next.disabled=tracks.length<2;
+ }
+ append(shelf.tracks);shelf.watch(append);
  const previous=tracks.indexOf(prior.file);if(previous>=0){index=previous;restore=Number.isFinite(prior.time)?Math.max(0,prior.time):0;}
  toggle.disabled=false;next.disabled=tracks.length<2;status.textContent='Ready · '+label();
 }).catch(()=>{status.textContent='Soundtrack unavailable. The research remains fully usable.';});
@@ -50,3 +60,56 @@ if(entrance){
  close.addEventListener('click',()=>{panel.querySelector('iframe')?.remove();panel.hidden=true;entrance.setAttribute('aria-expanded','false');entrance.focus();});
 }
 })();
+
+// BEN.MD · Resonance v1. Vendored with the player. Only data crosses sites.
+function resonanceCatalog() {
+  const root = location.hostname === 'benamuwo.me'
+    ? new URL('/resonance/', location.origin)
+    : new URL('https://ravenseldon.github.io/Resonance/');
+  const key = 'ben.resonance.catalog.v1';
+  const tracks = [];
+  const ids = new Set();
+  function decode(data) {
+    if (data?.version !== 1 || !Array.isArray(data.tracks) || !data.tracks.length || data.tracks.length > 2000) throw Error('Invalid catalog');
+    const unique = new Set();
+    return data.tracks.map(({id, ext, artist, title}) => {
+      if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id) || unique.has(id) ||
+          !['mp3','m4a'].includes(ext) || [artist,title].some(s => typeof s !== 'string' || !s.trim() || s.length > 120)) throw Error('Invalid song');
+      unique.add(id);
+      return { id: 'rs-' + id, artist, title, ext, src: new URL('audio/' + id + '.' + ext, root).href };
+    });
+  }
+  // Additions never reorder a running playlist. Retirements take effect next visit.
+  function append(list) {
+    const added = list.filter(t => !ids.has(t.id));
+    added.forEach(t => { ids.add(t.id); tracks.push(t); });
+    return added;
+  }
+  try { append(decode(JSON.parse(localStorage.getItem(key)))); } catch { /* optional */ }
+  function watch(accept) {
+    let busy = false, last = 0;
+    async function refresh() {
+      if (busy || document.hidden || Date.now() - last < 10000) return;
+      busy = true; last = Date.now();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      try {
+        const response = await fetch(new URL('library.json', root), {
+          signal: controller.signal, cache: 'no-cache', credentials: 'omit', referrerPolicy: 'no-referrer'
+        });
+        if (!response.ok) return;
+        const data = await response.json();
+        const added = append(decode(data));
+        try { localStorage.setItem(key, JSON.stringify(data)); } catch { /* optional */ }
+        if (added.length) accept(added);
+      } catch { /* Local playlist and active audio remain intact. */ }
+      finally { clearTimeout(timer); busy = false; }
+    }
+    refresh();
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('online', refresh);
+    window.addEventListener('pageshow', refresh);
+    setInterval(refresh, 90000);
+  }
+  return { tracks, watch };
+}
